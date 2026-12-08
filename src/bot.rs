@@ -54,6 +54,14 @@ pub struct VersusBot {
 }
 
 impl VersusBot {
+    pub fn new_seeded(resources: &Path, seed: u64) -> Self {
+        Self {
+            player: SimpleBot::from_game(Game::load_seeded(resources, seed), true),
+            opponent: Game::load_seeded(resources, seed),
+            hard_drop_only: false,
+        }
+    }
+
     pub fn new_bad(config: &Path) -> Self {
         Self {
             player: SimpleBot::with_threads(config, false),
@@ -176,7 +184,10 @@ impl SinglePlayerBot for SimpleBot {
 
 impl SimpleBot {
     pub fn with_threads(config: &Path, multithreaded: bool) -> Self {
-        let game = Game::load(config);
+        Self::from_game(Game::load(config), multithreaded)
+    }
+
+    fn from_game(game: Game, multithreaded: bool) -> Self {
         let mut workers = Vec::new();
         if multithreaded {
             for _ in 0..4 {
