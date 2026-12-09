@@ -1,3 +1,4 @@
+use super::benchmark::{MATCH_INTERVAL, Ticket, match_metrics, plan_matches};
 use super::{
     Args, MAX_LINE_BYTES, MatchGame, OUTBOX_CAPACITY, Ratings, ResultForPlayer, TICK_INTERVAL,
     leaderboard_response, outcome_if_finished, parse_input, record_result, register_name,
@@ -7,7 +8,6 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ enum Incoming {
 struct Connection {
     stream: TcpStream,
     username: Option<String>,
+    ticket: Option<Ticket>,
     input: Vec<u8>,
     discarding: bool,
     output: VecDeque<String>,
@@ -39,6 +40,7 @@ impl Connection {
         Ok(Self {
             stream,
             username: None,
+            ticket: None,
             input: Vec::new(),
             discarding: false,
             output: VecDeque::new(),
@@ -201,15 +203,25 @@ pub(super) fn run_parent(args: Args, listener: TcpListener, ratings: Ratings) ->
 
 impl Parent {
     fn run(&mut self) -> io::Result<()> {
+        let mut next_match = Instant::now();
         loop {
             self.reap_games();
-            self.start_matches();
+            let now = Instant::now();
+            if self.waiting.is_empty() {
+                next_match = now;
+            } else if now >= next_match {
+                self.start_matches(now);
+                next_match = now + MATCH_INTERVAL;
+            }
 
             let mut fds = vec![poll_fd(self.listener.as_raw_fd(), libc::POLLIN)];
             fds.extend(self.connections.values().map(|conn| conn.poll_fd(true)));
 
-            // check for child exits even when every client socket is quiet
-            let timeout = (!self.games.is_empty()).then_some(Duration::from_millis(20));
+            // check for new matches and finished games even when no messages arrive
+            let until_match = (!self.waiting.is_empty())
+                .then(|| next_match.saturating_duration_since(Instant::now()));
+            let until_reap = (!self.games.is_empty()).then_some(Duration::from_millis(20));
+            let timeout = until_match.into_iter().chain(until_reap).min();
             wait_for_io(&mut fds, timeout)?;
 
             for fd in &fds[1..] {
@@ -288,6 +300,7 @@ impl Parent {
             {
                 conn.send("QUEUEING\n")?;
                 conn.username = Some(username.to_owned());
+                conn.ticket = Some(Ticket::new(self.ratings[username].elo));
                 self.busy.insert(username.to_owned());
                 self.waiting.push_back(fd);
                 Ok(())
@@ -296,26 +309,19 @@ impl Parent {
         }
     }
 
-    fn start_matches(&mut self) {
-        loop {
-            // skip connections that still have a partial command or pending output
-            let mut ready = self
-                .waiting
-                .iter()
-                .copied()
-                .filter(|fd| self.connections[fd].ready_for_game());
+    fn start_matches(&mut self, now: Instant) {
+        let pairs = plan_matches(
+            self.waiting.iter().filter_map(|&fd| {
+                let conn = &self.connections[&fd];
+                conn.ready_for_game().then(|| (fd, conn.ticket.unwrap()))
+            }),
+            now,
+        );
 
-            let (Some(zero), Some(one)) = (ready.next(), ready.next()) else {
-                return;
-            };
-
-            self.waiting.retain(|&fd| fd != zero && fd != one);
-            let players = [
-                self.connections.remove(&zero).unwrap(),
-                self.connections.remove(&one).unwrap(),
-            ];
-
-            match self.spawn_game(&players) {
+        for pair in pairs {
+            let players = pair.map(|fd| self.connections.remove(&fd).unwrap());
+            let metrics = match_metrics(players[0].ticket.unwrap(), players[1].ticket.unwrap(), now);
+            match self.spawn_game(&players, &metrics) {
                 Ok(child) => self.games.push(ActiveGame { child, players }),
                 Err(error) => {
                     eprintln!("could not start game process: {error}");
@@ -326,14 +332,16 @@ impl Parent {
                 }
             }
         }
+
+        self.waiting.retain(|fd| self.connections.contains_key(fd));
     }
 
-    fn spawn_game(&self, players: &[Connection; 2]) -> io::Result<Child> {
+    fn spawn_game(&self, players: &[Connection; 2], metrics: &str) -> io::Result<Child> {
         let zero = OwnedFd::from(players[0].stream.try_clone()?);
         let one = OwnedFd::from(players[1].stream.try_clone()?);
 
-        // hand the child just the two game sockets
-        Command::new(&self.executable)
+        let mut child = Command::new(&self.executable);
+        child
             .args(["--mode", "multi-process", "--game-child", "--port", "0"])
             .arg("--resources")
             .arg(&self.args.resources)
@@ -341,9 +349,14 @@ impl Parent {
             .arg(&self.args.trace_dir)
             .arg("--max-game-ticks")
             .arg(self.args.max_game_ticks.to_string())
-            .stdin(Stdio::from(zero))
-            .stdout(Stdio::from(one))
-            .spawn()
+            .arg("--match-metrics")
+            .arg(metrics);
+
+        if let Some(dir) = &self.args.tick_stats {
+            child.arg("--tick-stats").arg(dir);
+        }
+
+        child.stdin(Stdio::from(zero)).stdout(Stdio::from(one)).spawn()
     }
 
     fn reap_games(&mut self) {
@@ -380,6 +393,7 @@ impl Parent {
 
             for (id, mut conn) in game.players.into_iter().enumerate() {
                 self.busy.remove(&conn.username.take().unwrap());
+                conn.ticket = None;
                 if let Some(results) = results {
                     if conn.send(results[id].message()).is_ok() {
                         self.connections.insert(conn.stream.as_raw_fd(), conn);
@@ -443,13 +457,14 @@ fn play_game(args: &Args) -> io::Result<[ResultForPlayer; 2]> {
             }
         }
 
+        let woke_at = Instant::now();
         if let Some(outcome) = outcome_if_finished(!connected[0], !connected[1]) {
             results = outcome;
             break;
         }
 
         let actions = slots.map(|slot| slot.unwrap_or('E'));
-        let (frame, outcome) = game.step(tick, actions);
+        let (frame, outcome) = game.step(tick, woke_at, actions);
         for id in 0..2 {
             if players[id].send(frame.clone()).is_err() {
                 disconnect(&players[id], &mut connected[id]);
@@ -467,7 +482,11 @@ fn play_game(args: &Args) -> io::Result<[ResultForPlayer; 2]> {
         }
     }
 
-    game.save_trace(&args.trace_dir);
+    game.save_outputs(
+        &args.trace_dir,
+        args.tick_stats.as_deref(),
+        args.match_metrics.as_deref().unwrap_or(""),
+    );
     flush_final_frames(&mut players, &mut connected)?;
     Ok(results)
 }

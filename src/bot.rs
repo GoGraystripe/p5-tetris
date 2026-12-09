@@ -51,6 +51,7 @@ pub struct VersusBot {
     player: SimpleBot,
     opponent: Game,
     hard_drop_only: bool,
+    search_layers: Option<usize>,
 }
 
 impl VersusBot {
@@ -59,6 +60,16 @@ impl VersusBot {
             player: SimpleBot::from_game(Game::load_seeded(resources, seed), true),
             opponent: Game::load_seeded(resources, seed),
             hard_drop_only: false,
+            search_layers: None,
+        }
+    }
+
+    pub fn new_for_load(resources: &Path, seed: u64, layers: usize) -> Self {
+        Self {
+            player: SimpleBot::from_game(Game::load_seeded(resources, seed), false),
+            opponent: Game::load_seeded(resources, seed),
+            hard_drop_only: layers == 0,
+            search_layers: Some(layers),
         }
     }
 
@@ -67,6 +78,7 @@ impl VersusBot {
             player: SimpleBot::with_threads(config, false),
             opponent: Game::load(config),
             hard_drop_only: true,
+            search_layers: None,
         }
     }
 
@@ -81,6 +93,7 @@ impl MultiPlayerBot for VersusBot {
             player: SimpleBot::new(config),
             opponent: Game::load(config),
             hard_drop_only: false,
+            search_layers: None,
         }
     }
 
@@ -88,7 +101,11 @@ impl MultiPlayerBot for VersusBot {
         if self.hard_drop_only {
             return TetrisAction::H;
         }
-        self.player.get_move()
+        match self.search_layers {
+            Some(layers) if !self.player.game.game_over => self.player.search_with_limit(layers),
+            Some(_) => TetrisAction::E,
+            None => self.player.get_move(),
+        }
     }
 
     fn update_with(&mut self, p_actions: &[TetrisAction]) {
@@ -198,6 +215,10 @@ impl SimpleBot {
     }
 
     fn search(&self) -> TetrisAction {
+        self.search_with_limit(usize::MAX)
+    }
+
+    fn search_with_limit(&self, max_layers: usize) -> TetrisAction {
         let piece = &self.game.current_piece;
         let shape = &self.game.shapes[&piece.piece_type];
         let kicks = Arc::new(self.game.wall_kicks[&shape.wall_kick].clone());
@@ -219,7 +240,10 @@ impl SimpleBot {
         let mut best_score = i32::MIN;
         let mut best_action = TetrisAction::H;
 
-        while !current_depth.is_empty() {
+        for _ in 0..max_layers {
+            if current_depth.is_empty() {
+                break;
+            }
             let mut worker_results = Vec::new();
             if !self.workers.is_empty() {
                 let chunk_size = ((current_depth.len() + 3) / 4);

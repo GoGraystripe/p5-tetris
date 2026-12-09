@@ -26,6 +26,12 @@ enum Command {
 
         #[arg(long)]
         resources: PathBuf,
+
+        #[arg(long)]
+        search_layers: Option<usize>,
+
+        #[arg(long)]
+        events: bool,
     },
 }
 
@@ -203,9 +209,18 @@ fn main() -> io::Result<()> {
         Command::Matchmake {
             username,
             resources,
+            search_layers,
+            events,
         } => {
             let (player, seed) = client.matchmake(&username)?;
-            let bot = VersusBot::new_seeded(&resources, seed);
+            if events {
+                println!("GAME_START");
+            }
+
+            let bot = match search_layers {
+                Some(layers) => VersusBot::new_for_load(&resources, seed, layers),
+                None => VersusBot::new_seeded(&resources, seed),
+            };
             println!("{}", client.play(player, bot)?);
             Ok(())
         }

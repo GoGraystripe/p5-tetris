@@ -1,3 +1,4 @@
+use super::benchmark::{MATCH_INTERVAL, Ticket, match_metrics, take_matches};
 use super::{
     Args, MAX_LINE_BYTES, MatchGame, OUTBOX_CAPACITY, Phase, Ratings, ResultForPlayer,
     TICK_INTERVAL, leaderboard_response, outcome_if_finished, parse_input, record_result,
@@ -7,6 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::TcpListener as StdListener;
 use std::sync::{Arc, Mutex};
+use std::time::Instant as SampleInstant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, tcp::OwnedReadHalf};
 use tokio::runtime::Builder;
@@ -61,6 +63,7 @@ impl Peer {
 struct Player {
     username: String,
     peer: Arc<Peer>,
+    ticket: Ticket,
 }
 
 #[derive(Default)]
@@ -87,6 +90,16 @@ pub(super) fn run(args: Args, listener: StdListener, ratings: Ratings) -> io::Re
             args,
             ratings: Arc::new(AsyncMutex::new(ratings)),
             queue: Mutex::new(Queue::default()),
+        });
+
+        let matchmaker = Arc::clone(&server);
+        tokio::spawn(async move {
+            let mut clock = time::interval(MATCH_INTERVAL);
+            clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                clock.tick().await;
+                matchmaker.start_matches();
+            }
         });
 
         loop {
@@ -212,8 +225,9 @@ impl Server {
                 peer.send(reply);
             }
             Some(("MATCHMAKE", username)) if valid_username(username) => {
-                if self.ratings.lock().await.contains_key(username) {
-                    self.enqueue(peer, username);
+                let elo = self.ratings.lock().await.get(username).map(|rating| rating.elo);
+                if let Some(elo) = elo {
+                    self.enqueue(peer, username, elo);
                 } else {
                     peer.send("ERR\n");
                 }
@@ -226,7 +240,7 @@ impl Server {
         Ok(())
     }
 
-    fn enqueue(self: &Arc<Self>, peer: &Arc<Peer>, username: &str) {
+    fn enqueue(&self, peer: &Arc<Peer>, username: &str, elo: f64) {
         let mut queue = self.queue.lock().unwrap();
 
         if queue.busy.contains(username) || !matches!(*peer.phase.lock().unwrap(), Phase::Idle) {
@@ -241,26 +255,9 @@ impl Server {
         let player = Player {
             username: username.to_owned(),
             peer: Arc::clone(peer),
+            ticket: Ticket::new(elo),
         };
         queue.busy.insert(player.username.clone());
-
-        while let Some(opponent) = queue.waiting.pop_front() {
-            if opponent.peer.is_closed() {
-                queue.busy.remove(&opponent.username);
-                continue;
-            }
-
-            *opponent.peer.phase.lock().unwrap() = Phase::Playing(None);
-            *peer.phase.lock().unwrap() = Phase::Playing(None);
-
-            let server = Arc::clone(self);
-            drop(queue);
-            tokio::spawn(async move {
-                server.run_game([opponent, player]).await;
-            });
-            return;
-        }
-
         *peer.phase.lock().unwrap() = Phase::Queued;
         queue.waiting.push_back(player);
     }
@@ -278,7 +275,37 @@ impl Server {
         }
     }
 
-    async fn run_game(&self, players: [Player; 2]) {
+    fn start_matches(self: &Arc<Self>) {
+        let (now, pairs) = {
+            let mut queue = self.queue.lock().unwrap();
+            let Queue { waiting, busy, .. } = &mut *queue;
+            waiting.retain(|player| {
+                if player.peer.is_closed() {
+                    busy.remove(&player.username);
+                    false
+                } else {
+                    true
+                }
+            });
+
+            let now = SampleInstant::now();
+            let pairs = take_matches(waiting, |player| player.ticket, now);
+            for player in pairs.iter().flatten() {
+                *player.peer.phase.lock().unwrap() = Phase::Playing(None);
+            }
+            (now, pairs)
+        };
+
+        for players in pairs {
+            let metrics = match_metrics(players[0].ticket, players[1].ticket, now);
+            let server = Arc::clone(self);
+            tokio::spawn(async move {
+                server.run_game(players, metrics).await;
+            });
+        }
+    }
+
+    async fn run_game(&self, players: [Player; 2], metrics: String) {
         let resources = self.args.resources.clone();
 
         let mut game = match task::spawn_blocking(move || MatchGame::new(&resources)).await {
@@ -305,13 +332,14 @@ impl Server {
 
         for tick in 0..self.args.max_game_ticks {
             clock.tick().await;
+            let woke_at = SampleInstant::now();
 
             if let Some(outcome) = disconnected_outcome(&players) {
                 results = outcome;
                 break;
             }
 
-            let (frame, outcome) = game.step(tick, take_actions(&players));
+            let (frame, outcome) = game.step(tick, woke_at, take_actions(&players));
             let frame: Arc<str> = frame.into();
 
             players[0].peer.send(Arc::clone(&frame));
@@ -324,8 +352,13 @@ impl Server {
         }
 
         let trace_dir = self.args.trace_dir.clone();
-        if let Err(error) = task::spawn_blocking(move || game.save_trace(&trace_dir)).await {
-            eprintln!("could not finish game trace: {error}");
+        let stats_dir = self.args.tick_stats.clone();
+        if let Err(error) = task::spawn_blocking(move || {
+            game.save_outputs(&trace_dir, stats_dir.as_deref(), &metrics);
+        })
+        .await
+        {
+            eprintln!("could not finish game output: {error}");
         }
 
         let names = players.each_ref().map(|player| player.username.clone());

@@ -19,6 +19,11 @@ mod process;
 #[path = "tetris_server/async_server.rs"]
 mod async_server;
 
+#[path = "tetris_server/benchmark.rs"]
+mod benchmark;
+
+use benchmark::{MATCH_INTERVAL, Ticket, match_metrics, take_matches, write_tick_stats};
+
 const TICK_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const MAX_LINE_BYTES: u64 = 1024;
 const OUTBOX_CAPACITY: usize = 256;
@@ -43,6 +48,12 @@ struct Args {
 
     #[arg(long, hide = true)]
     game_child: bool,
+
+    #[arg(long)]
+    tick_stats: Option<PathBuf>,
+
+    #[arg(long, hide = true, allow_hyphen_values = true)]
+    match_metrics: Option<String>,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -151,6 +162,7 @@ impl Peer {
 struct Player {
     username: String,
     peer: Arc<Peer>,
+    ticket: Ticket,
 }
 
 struct Lobby {
@@ -224,26 +236,10 @@ impl Server {
         let player = Player {
             username: username.to_owned(),
             peer: Arc::clone(peer),
+            ticket: Ticket::new(lobby.ratings[username].elo),
         };
         lobby.busy.insert(player.username.clone());
-
-        while let Some(opponent) = lobby.waiting.pop_front() {
-            if opponent.peer.is_disconnected() {
-                lobby.busy.remove(&opponent.username);
-                continue;
-            }
-
-            *opponent.peer.phase.lock().unwrap() = Phase::Playing(None);
-            *peer.phase.lock().unwrap() = Phase::Playing(None);
-
-            let server = Arc::clone(self);
-            drop(lobby);
-            thread::spawn(move || server.run_game([opponent, player]));
-            return;
-        }
-
         *peer.phase.lock().unwrap() = Phase::Queued;
-
         lobby.waiting.push_back(player);
     }
 
@@ -260,7 +256,35 @@ impl Server {
         }
     }
 
-    fn run_game(&self, players: [Player; 2]) {
+    fn start_matches(self: &Arc<Self>) {
+        let (now, pairs) = {
+            let mut lobby = self.lobby.lock().unwrap();
+            let Lobby { waiting, busy, .. } = &mut *lobby;
+            waiting.retain(|player| {
+                if player.peer.is_disconnected() {
+                    busy.remove(&player.username);
+                    false
+                } else {
+                    true
+                }
+            });
+
+            let now = Instant::now();
+            let pairs = take_matches(waiting, |player| player.ticket, now);
+            for player in pairs.iter().flatten() {
+                *player.peer.phase.lock().unwrap() = Phase::Playing(None);
+            }
+            (now, pairs)
+        };
+
+        for players in pairs {
+            let metrics = match_metrics(players[0].ticket, players[1].ticket, now);
+            let server = Arc::clone(self);
+            thread::spawn(move || server.run_game(players, metrics));
+        }
+    }
+
+    fn run_game(&self, players: [Player; 2], metrics: String) {
         let mut game = MatchGame::new(&self.args.resources);
         let seed = game.seed;
 
@@ -275,6 +299,7 @@ impl Server {
             // use a fixed schedule so processing time does not shift future ticks
             deadline += TICK_INTERVAL;
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let woke_at = Instant::now();
 
             if let Some(outcome) = outcome_if_finished(
                 players[0].peer.is_disconnected(),
@@ -284,7 +309,7 @@ impl Server {
                 break;
             }
 
-            let (frame, outcome) = game.step(tick, take_actions(&players));
+            let (frame, outcome) = game.step(tick, woke_at, take_actions(&players));
 
             let frame: Arc<str> = frame.into();
 
@@ -305,7 +330,11 @@ impl Server {
             }
         }
 
-        game.save_trace(&self.args.trace_dir);
+        game.save_outputs(
+            &self.args.trace_dir,
+            self.args.tick_stats.as_deref(),
+            &metrics,
+        );
 
         self.finish_game(&players, results);
     }
@@ -444,12 +473,17 @@ fn save_ratings(ratings: &Ratings) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-fn write_trace(dir: &Path, seed: u64, traces: &[String; 2]) -> io::Result<()> {
+fn write_trace(dir: &Path, seed: u64, traces: &[String; 2]) -> io::Result<String> {
     for suffix in 0_u64.. {
-        let path = dir.join(format!("{seed}-{suffix}.txt"));
-        match OpenOptions::new().write(true).create_new(true).open(path) {
+        let filename = format!("{seed}-{suffix}.txt");
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(&filename))
+        {
             Ok(mut file) => {
-                return write!(file, "{seed}\n{}\n{}\n", traces[0], traces[1]);
+                write!(file, "{seed}\n{}\n{}\n", traces[0], traces[1])?;
+                return Ok(filename);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -464,6 +498,7 @@ struct MatchGame {
     zero: Game,
     one: Game,
     traces: [String; 2],
+    timestamps: Vec<Instant>,
 }
 
 impl MatchGame {
@@ -474,11 +509,22 @@ impl MatchGame {
             zero: Game::load_seeded(resources, seed),
             one: Game::load_seeded(resources, seed),
             traces: [String::new(), String::new()],
+            timestamps: Vec::new(),
         }
     }
 
-    fn step(&mut self, tick: u32, [p0, p1]: [char; 2]) -> (String, Option<[ResultForPlayer; 2]>) {
+    fn step(
+        &mut self,
+        tick: u32,
+        woke_at: Instant,
+        [p0, p1]: [char; 2],
+    ) -> (String, Option<[ResultForPlayer; 2]>) {
+
+        // record only ticks that apply actions
+        self.timestamps.push(woke_at);
+
         Game::multiplayer_tick(&mut self.zero, &mut self.one, p0, p1);
+
         self.traces[0].push(p0);
         self.traces[1].push(p1);
 
@@ -487,9 +533,21 @@ impl MatchGame {
         (frame, outcome)
     }
 
-    fn save_trace(&self, dir: &Path) {
-        if let Err(error) = write_trace(dir, self.seed, &self.traces) {
-            eprintln!("could not write game trace: {error}");
+    fn save_outputs(&self, trace_dir: &Path, stats_dir: Option<&Path>, metrics: &str) {
+        let result = (|| -> io::Result<()> {
+            let filename = write_trace(trace_dir, self.seed, &self.traces)?;
+            if let Some(dir) = stats_dir {
+                let file = fs::File::create(dir.join(&filename))?;
+                let mut output = io::BufWriter::new(file);
+                write_tick_stats(&mut output, &self.timestamps)?;
+                output.flush()?;
+                fs::write(dir.join("matches").join(filename), format!("{metrics}\n"))?;
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            eprintln!("could not save game output: {error}");
         }
     }
 }
@@ -562,6 +620,15 @@ fn main() -> io::Result<()> {
     // check the game resources before accepting any connections
     Game::load(&args.resources);
     fs::create_dir_all(&args.trace_dir)?;
+    if let Some(dir) = &args.tick_stats {
+        fs::create_dir_all(dir.join("matches"))?;
+        if dir.canonicalize()? == args.trace_dir.canonicalize()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--tick-stats and --trace-dir must be different directories",
+            ));
+        }
+    }
 
     let ratings = load_ratings()?;
 
@@ -585,6 +652,12 @@ fn main() -> io::Result<()> {
     });
 
     eprintln!("listening on {}", listener.local_addr()?);
+
+    let matchmaker = Arc::clone(&server);
+    thread::spawn(move || loop {
+        thread::sleep(MATCH_INTERVAL);
+        matchmaker.start_matches();
+    });
 
     for incoming in listener.incoming() {
         match incoming {
