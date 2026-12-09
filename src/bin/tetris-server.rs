@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "tetris_server/process.rs"]
+mod process;
+
 const TICK_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const MAX_LINE_BYTES: u64 = 1024;
 const OUTBOX_CAPACITY: usize = 256;
@@ -34,11 +37,15 @@ struct Args {
 
     #[arg(long, default_value_t = 18_000)]
     max_game_ticks: u32,
+
+    #[arg(long, hide = true)]
+    game_child: bool,
 }
 
 #[derive(Clone, ValueEnum)]
 enum Mode {
     Threads,
+    MultiProcess,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -189,48 +196,12 @@ impl Server {
 
     fn register(&self, peer: &Peer, username: &str) {
         let mut lobby = self.lobby.lock().unwrap();
-
-        if lobby.ratings.contains_key(username) {
-            peer.send("ERR\n");
-            return;
-        }
-
-        lobby.ratings.insert(username.to_owned(), Rating::default());
-
-        if let Err(error) = save_ratings(&lobby.ratings) {
-            lobby.ratings.remove(username);
-            eprintln!("could not save registration: {error}");
-            peer.send("ERR\n");
-
-            return;
-        }
-
-        peer.send("OK\n");
+        peer.send(register_name(&mut lobby.ratings, username));
     }
 
     fn send_leaderboard(&self, peer: &Peer) {
         let ratings = self.lobby.lock().unwrap().ratings.clone();
-        let mut rows: Vec<_> = ratings.iter().collect();
-        rows.sort_by(|(name_a, a), (name_b, b)| {
-            b.elo.total_cmp(&a.elo).then_with(|| name_a.cmp(name_b))
-        });
-
-        let mut response = format!("LEADERBOARD {}\n", rows.len());
-        for (index, (username, rating)) in rows.into_iter().enumerate() {
-            writeln!(
-                response,
-                "{} {} {:.3} {} {} {}",
-                index + 1,
-                username,
-                rating.elo,
-                rating.wins,
-                rating.losses,
-                rating.draws
-            )
-            .unwrap();
-        }
-
-        peer.send(response);
+        peer.send(leaderboard_response(&ratings));
     }
 
     fn matchmake(self: &Arc<Self>, peer: &Arc<Peer>, username: &str) {
@@ -287,15 +258,13 @@ impl Server {
     }
 
     fn run_game(&self, players: [Player; 2]) {
-        let seed = rand::random::<u64>();
-        let mut game_zero = Game::load_seeded(&self.args.resources, seed);
-        let mut game_one = Game::load_seeded(&self.args.resources, seed);
+        let mut game = MatchGame::new(&self.args.resources);
+        let seed = game.seed;
 
         for (id, player) in players.iter().enumerate() {
             player.peer.send(format!("GAME_START {id} {seed}\n"));
         }
 
-        let mut traces = [String::new(), String::new()];
         let mut deadline = Instant::now();
         let mut results = [ResultForPlayer::Draw; 2];
 
@@ -312,17 +281,14 @@ impl Server {
                 break;
             }
 
-            let [p0, p1] = take_actions(&players);
+            let (frame, outcome) = game.step(tick, take_actions(&players));
 
-            Game::multiplayer_tick(&mut game_zero, &mut game_one, p0, p1);
-            traces[0].push(p0);
-            traces[1].push(p1);
+            let frame: Arc<str> = frame.into();
 
-            let frame: Arc<str> = format!("FRAME {tick} {p0} {p1}\n").into();
             players[0].peer.send(Arc::clone(&frame));
             players[1].peer.send(frame);
 
-            if let Some(outcome) = outcome_if_finished(game_zero.game_over, game_one.game_over) {
+            if let Some(outcome) = outcome {
                 results = outcome;
                 break;
             }
@@ -336,9 +302,7 @@ impl Server {
             }
         }
 
-        if let Err(error) = write_trace(&self.args.trace_dir, seed, &traces) {
-            eprintln!("could not write game trace: {error}");
-        }
+        game.save_trace(&self.args.trace_dir);
 
         self.finish_game(&players, results);
     }
@@ -346,20 +310,11 @@ impl Server {
     fn finish_game(&self, players: &[Player; 2], results: [ResultForPlayer; 2]) {
         let mut lobby = self.lobby.lock().unwrap();
 
-        // use both old ratings before making either update visible
-        let old_elo = [
-            lobby.ratings[&players[0].username].elo,
-            lobby.ratings[&players[1].username].elo,
-        ];
-
-        for (id, player) in players.iter().enumerate() {
-            let rating = lobby.ratings.get_mut(&player.username).unwrap();
-            results[id].apply(rating, old_elo[1 - id]);
-        }
-
-        if let Err(error) = save_ratings(&lobby.ratings) {
-            eprintln!("could not save game result: {error}");
-        }
+        record_result(
+            &mut lobby.ratings,
+            [&players[0].username, &players[1].username],
+            results,
+        );
 
         for (player, result) in players.iter().zip(results) {
             let mut phase = player.peer.phase.lock().unwrap();
@@ -503,6 +458,93 @@ fn write_trace(dir: &Path, seed: u64, traces: &[String; 2]) -> io::Result<()> {
     Err(io::Error::other("no available trace filename"))
 }
 
+struct MatchGame {
+    seed: u64,
+    zero: Game,
+    one: Game,
+    traces: [String; 2],
+}
+
+impl MatchGame {
+    fn new(resources: &Path) -> Self {
+        let seed = rand::random::<u64>();
+        Self {
+            seed,
+            zero: Game::load_seeded(resources, seed),
+            one: Game::load_seeded(resources, seed),
+            traces: [String::new(), String::new()],
+        }
+    }
+
+    fn step(&mut self, tick: u32, [p0, p1]: [char; 2]) -> (String, Option<[ResultForPlayer; 2]>) {
+        Game::multiplayer_tick(&mut self.zero, &mut self.one, p0, p1);
+        self.traces[0].push(p0);
+        self.traces[1].push(p1);
+
+        let frame = format!("FRAME {tick} {p0} {p1}\n");
+        let outcome = outcome_if_finished(self.zero.game_over, self.one.game_over);
+        (frame, outcome)
+    }
+
+    fn save_trace(&self, dir: &Path) {
+        if let Err(error) = write_trace(dir, self.seed, &self.traces) {
+            eprintln!("could not write game trace: {error}");
+        }
+    }
+}
+
+fn leaderboard_response(ratings: &Ratings) -> String {
+    let mut rows: Vec<_> = ratings.iter().collect();
+    rows.sort_by(|(name_a, a), (name_b, b)| {
+        b.elo.total_cmp(&a.elo).then_with(|| name_a.cmp(name_b))
+    });
+
+    let mut response = format!("LEADERBOARD {}\n", rows.len());
+    for (index, (username, rating)) in rows.into_iter().enumerate() {
+        writeln!(
+            response,
+            "{} {} {:.3} {} {} {}",
+            index + 1,
+            username,
+            rating.elo,
+            rating.wins,
+            rating.losses,
+            rating.draws
+        )
+        .unwrap();
+    }
+
+    response
+}
+
+fn record_result(ratings: &mut Ratings, names: [&str; 2], results: [ResultForPlayer; 2]) {
+    let old_elo = [ratings[names[0]].elo, ratings[names[1]].elo];
+
+    for id in 0..2 {
+        let rating = ratings.get_mut(names[id]).unwrap();
+        results[id].apply(rating, old_elo[1 - id]);
+    }
+
+    if let Err(error) = save_ratings(ratings) {
+        eprintln!("could not save game result: {error}");
+    }
+}
+
+fn register_name(ratings: &mut Ratings, username: &str) -> &'static str {
+    if ratings.contains_key(username) {
+        return "ERR\n";
+    }
+
+    ratings.insert(username.to_owned(), Rating::default());
+    if let Err(error) = save_ratings(ratings) {
+        ratings.remove(username);
+        eprintln!("could not save registration: {error}");
+        return "ERR\n";
+    }
+
+    "OK\n"
+}
+
 fn main() -> io::Result<()> {
     let args = Args::parse();
     if args.max_game_ticks == 0 {
@@ -512,8 +554,8 @@ fn main() -> io::Result<()> {
         ));
     }
 
-    match args.mode {
-        Mode::Threads => {}
+    if args.game_child {
+        std::process::exit(process::run_child(&args));
     }
 
     // check the game resources before accepting any connections
@@ -521,7 +563,12 @@ fn main() -> io::Result<()> {
     fs::create_dir_all(&args.trace_dir)?;
     
     let ratings = load_ratings()?;
+
     let listener = TcpListener::bind(("0.0.0.0", args.port))?;
+
+    if matches!(args.mode, Mode::MultiProcess) {
+        return process::run_parent(args, listener, ratings);
+    }
     let server = Arc::new(Server {
         args,
         lobby: Mutex::new(Lobby {

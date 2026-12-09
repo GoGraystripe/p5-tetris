@@ -177,6 +177,7 @@ name = "p5_tetris"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "rand",
  "rand_xoshiro",
  "serde",
