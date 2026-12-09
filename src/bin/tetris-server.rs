@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 #[path = "tetris_server/process.rs"]
 mod process;
 
+#[path = "tetris_server/async_server.rs"]
+mod async_server;
+
 const TICK_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const MAX_LINE_BYTES: u64 = 1024;
 const OUTBOX_CAPACITY: usize = 256;
@@ -46,6 +49,7 @@ struct Args {
 enum Mode {
     Threads,
     MultiProcess,
+    Async,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -165,7 +169,6 @@ impl Server {
         let mut phase = peer.phase.lock().unwrap();
 
         if let Phase::Playing(slot) = &mut *phase {
-
             // keep the first valid input until the next tick takes it
             if slot.is_none() {
                 *slot = line.and_then(parse_input);
@@ -393,9 +396,7 @@ fn valid_username(username: &str) -> bool {
 
 fn parse_input(line: &str) -> Option<char> {
     match line.strip_prefix("INPUT ")?.as_bytes() {
-        [action @ (b'C' | b'W' | b'L' | b'R' | b'D' | b'H' | b'E')] => {
-            Some(char::from(*action))
-        }
+        [action @ (b'C' | b'W' | b'L' | b'R' | b'D' | b'H' | b'E')] => Some(char::from(*action)),
         _ => None,
     }
 }
@@ -561,7 +562,7 @@ fn main() -> io::Result<()> {
     // check the game resources before accepting any connections
     Game::load(&args.resources);
     fs::create_dir_all(&args.trace_dir)?;
-    
+
     let ratings = load_ratings()?;
 
     let listener = TcpListener::bind(("0.0.0.0", args.port))?;
@@ -569,6 +570,11 @@ fn main() -> io::Result<()> {
     if matches!(args.mode, Mode::MultiProcess) {
         return process::run_parent(args, listener, ratings);
     }
+
+    if matches!(args.mode, Mode::Async) {
+        return async_server::run(args, listener, ratings);
+    }
+
     let server = Arc::new(Server {
         args,
         lobby: Mutex::new(Lobby {
