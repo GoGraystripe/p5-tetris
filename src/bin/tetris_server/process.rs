@@ -298,7 +298,7 @@ impl Parent {
                     && self.ratings.contains_key(username)
                     && !self.busy.contains(username) =>
             {
-                conn.send("QUEUEING\n")?;
+                conn.send("QUEUING\n")?;
                 conn.username = Some(username.to_owned());
                 conn.ticket = Some(Ticket::new(self.ratings[username].elo));
                 self.busy.insert(username.to_owned());

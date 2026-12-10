@@ -248,7 +248,7 @@ impl Server {
             return;
         }
 
-        if !peer.send("QUEUEING\n") {
+        if !peer.send("QUEUING\n") {
             return;
         }
 

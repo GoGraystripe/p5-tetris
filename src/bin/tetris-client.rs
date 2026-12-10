@@ -99,9 +99,9 @@ impl Client {
         self.send(&format!("MATCHMAKE {username}"))?;
 
         match self.receive()?.as_str() {
-            "QUEUEING" => {}
+            "QUEUING" | "QUEUEING" => {}
             "ERR" => return Err(io::Error::other("server rejected matchmaking")),
-            _ => return Err(protocol_error("expected QUEUEING or ERR after MATCHMAKE")),
+            _ => return Err(protocol_error("expected a queue acknowledgement or ERR after MATCHMAKE")),
         }
 
         // wait for an opponent on the same connection
