@@ -37,23 +37,9 @@ pub struct Game {
 
 impl Game {
     pub fn load(resources: &Path) -> Self {
-        Self::load_with_seed(resources, None)
-    }
-
-    pub fn load_seeded(resources: &Path, seed: u64) -> Self {
-        Self::load_with_seed(resources, Some(expand_game_seed(seed)))
-    }
-
-    fn load_with_seed(resources: &Path, seed: Option<[u8; 16]>) -> Self {
-        let config_file = fs::read_to_string(resources.join("config.json"))
-            .expect("Could not read config.json");
-        let mut config: Config =
-            serde_json::from_str(&config_file).expect("Invalid config.json");
-
-        if let Some(seed) = seed {
-            config.random_seed = seed;
-        }
-
+        let config_path = resources.join("config.json");
+        let config_file = fs::read_to_string(config_path).expect("Could not read config.json");
+        let config: Config = serde_json::from_str(&config_file).expect("Invalid config.json");
         let shapes = crate::tetromino::load_pieces(resources);
         let wall_kicks = crate::tetromino::load_wall_kicks(resources);
         Self::new(config, shapes, wall_kicks)
@@ -342,20 +328,4 @@ impl Game {
             blocks,
         )))
     }
-}
-
-fn expand_game_seed(mut state: u64) -> [u8; 16] {
-    let mut seed = [0_u8; 16];
-
-    for chunk in seed.chunks_exact_mut(4) {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(11_634_580_027_462_260_723);
-
-        let word = (((state >> 18) ^ state) >> 27) as u32;
-        let rotation = (state >> 59) as u32;
-        chunk.copy_from_slice(&word.rotate_right(rotation).to_le_bytes());
-    }
-
-    seed
 }

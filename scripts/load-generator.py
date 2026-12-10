@@ -19,14 +19,15 @@ async def register(client, username, limit):
     async with limit:
         process = await asyncio.create_subprocess_exec(
             *client, "register", "--username", username,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
         )
         try:
-            status = await asyncio.wait_for(process.wait(), timeout=60)
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=60)
         finally:
             await stop_process(process)
 
-        if status:
+        # ERR just means an earlier run already registered this name
+        if process.returncode and output.strip() != b"ERR":
             raise RuntimeError(f"registration failed for {username}")
 
 

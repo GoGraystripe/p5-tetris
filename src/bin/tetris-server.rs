@@ -482,7 +482,8 @@ fn write_trace(dir: &Path, seed: u64, traces: &[String; 2]) -> io::Result<String
             .open(dir.join(&filename))
         {
             Ok(mut file) => {
-                write!(file, "{seed}\n{}\n{}\n", traces[0], traces[1])?;
+                // same as the project 5 multiplayer format: player 0 then player 1
+                write!(file, "{}\n{}\n", traces[0], traces[1])?;
                 return Ok(filename);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -506,8 +507,10 @@ impl MatchGame {
         let seed = rand::random::<u64>();
         Self {
             seed,
-            zero: Game::load_seeded(resources, seed),
-            one: Game::load_seeded(resources, seed),
+            // the GAME_START seed is only for the bots, pieces use config.json
+            // so the traces replay the same way as project 5
+            zero: Game::load(resources),
+            one: Game::load(resources),
             traces: [String::new(), String::new()],
             timestamps: Vec::new(),
         }

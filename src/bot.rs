@@ -55,19 +55,11 @@ pub struct VersusBot {
 }
 
 impl VersusBot {
-    pub fn new_seeded(resources: &Path, seed: u64) -> Self {
+    // pieces come from the config.json seed, same as the server's games
+    pub fn new_for_load(resources: &Path, layers: usize) -> Self {
         Self {
-            player: SimpleBot::from_game(Game::load_seeded(resources, seed), true),
-            opponent: Game::load_seeded(resources, seed),
-            hard_drop_only: false,
-            search_layers: None,
-        }
-    }
-
-    pub fn new_for_load(resources: &Path, seed: u64, layers: usize) -> Self {
-        Self {
-            player: SimpleBot::from_game(Game::load_seeded(resources, seed), false),
-            opponent: Game::load_seeded(resources, seed),
+            player: SimpleBot::from_game(Game::load(resources), false),
+            opponent: Game::load(resources),
             hard_drop_only: layers == 0,
             search_layers: Some(layers),
         }

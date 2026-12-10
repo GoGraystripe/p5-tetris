@@ -79,8 +79,8 @@ Work Credit: If you worked in a group, say who did what.
 [Naijei Jiang, NJ277]: Bot search, placement scoring, and gameplay checks
 [Grant Lin, GL537]: Worker pool, thread coordination, and performance
   measurements
-[Otto ___, ___]: Multiplayer replay, garbage handling, and bot match traces
-[Arielle Nudelman, an585]: Single-player simulator, board rules, and replay
+[Otto Halbhuber, OFH4]: Multiplayer replay, garbage handling, and bot match traces
+[Arielle Nudelman, AN585]: Single-player simulator, board rules, and replay
   tests
 
 Known Issues:
